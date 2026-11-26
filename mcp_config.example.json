@@ -1,0 +1,13 @@
+{
+  "_comentario": "MODO A (Recomendado Multi-IA en simultaneo): Arranca Servidor_MCP_AutoCAD.exe primero y usa este bloque en Antigravity, Claude Desktop, Cursor o Cline.",
+  "mcpServers": {
+    "autocad-hub": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "http://127.0.0.1:8000/sse"
+      ]
+    }
+  }
+}

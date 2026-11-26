@@ -1,0 +1,15 @@
+# Entornos virtuales y caches de Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Artefactos temporales de PyInstaller
+build/
+dist/
+*.spec
+
+# Respaldos locales y paquetes temporales
+*_backup.py
+release_tmp/
+*.log
