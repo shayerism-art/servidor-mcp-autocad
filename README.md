@@ -1,4 +1,4 @@
-# SERVIDOR MCP AUTOCAD (`autocad-hub` v2.1 Portable)
+# SERVIDOR MCP AUTOCAD (`autocad-hub` v2.2 Portable)
 
 Servidor puente **MCP (Model Context Protocol)** de alto rendimiento sobre **COM en Windows 10/11** que conecta múltiples agentes de IA (**Antigravity, Claude Desktop, Cursor, Cline, Windsurf, n8n**) en tiempo real con una o varias instancias abiertas de **AutoCAD (2013 a 2028+)** de manera simultánea.
 
@@ -12,7 +12,8 @@ Empaquetado como **ejecutable único portable (`Servidor_MCP_AutoCAD.exe`)**: fu
 - **Multi-Versión simultánea real:** Detecta automáticamente cualquier versión instalada en el equipo (ej. **AutoCAD 2021 + AutoCAD 2026 abiertas al mismo tiempo**) escaneando dinámicamente los `CLSID` y `ProgID` versionados en el Registro de Windows.
 - **Planos guardados y sin guardar:** Ve tanto archivos `.dwg` en disco como pestañas nuevas sin guardar (`Dibujo1`, `Drawing1`).
 - **Identificador único anti-colisión (`<año>:<nombre>`):** Ejemplo `2021:Dibujo1.dwg` y `2026:Dibujo1.dwg`, evitando choques cuando dos versiones tienen planos con el mismo nombre.
-- **Paralelismo seguro por proceso (`acad.exe`):** Candado independiente por instancia (`RLock` sobre COM `MTA`). Lo que envíes a AutoCAD 2021 y a AutoCAD 2026 corre en **paralelo real**; las órdenes a una misma instancia se encolan sin bloquear AutoCAD.
+- **Paralelismo seguro por proceso (`acad.exe`):** Candado independiente por instancia (`RLock` sobre COM `MTA`), espera de estado libre (`IsQuiescent`) y reintentos automáticos en `SendCommand` para evitar errores al cambiar de pestaña. Lo que envíes a AutoCAD 2021 y a AutoCAD 2026 corre en **paralelo real**; las órdenes a una misma instancia se encolan sin bloquear AutoCAD.
+- **Watchdog COM automático (`--refresh 20`) y `--auto-port`:** Hilo en segundo plano que actualiza periódicamente las instancias abiertas/cerradas de AutoCAD sin reiniciar el servidor, y opción `--auto-port` para buscar puerto libre (`8000..8009`) si el puerto base está ocupado.
 - **Prompt de seguridad integrado:** El servidor inyecta automáticamente las reglas de verificación (`listar_instancias` / `listar_planos`) en el protocolo MCP.
 
 ---
@@ -23,8 +24,9 @@ Empaquetado como **ejecutable único portable (`Servidor_MCP_AutoCAD.exe`)**: fu
 2. Extrae la carpeta en una ruta fija, por ejemplo `C:\Servidor_MCP_AutoCAD\`.
 3. Ejecuta **`iniciar_hub.bat`** como **usuario normal** *(nunca como Administrador)*. Verás:
    ```text
-   SERVIDOR MCP AUTOCAD v2.1 (Portable Multi-IA & Multi-Version)
+   SERVIDOR MCP AUTOCAD v2.2 (Portable Multi-IA & Multi-Version)
    Endpoint SSE  : http://127.0.0.1:8000/sse
+   Auto-refresco : cada 20s (watchdog COM activo)
    ```
 4. Abre tu(s) versión(es) de AutoCAD también como **usuario normal**.
 
@@ -84,7 +86,7 @@ Copia y pega este prompt al iniciar tu chat con la IA (más variantes en [`PROMP
 
 ---
 
-## Herramientas Expuestas (`11 Tools` + `1 Prompt`)
+## Herramientas Expuestas (`12 Tools` + `1 Prompt`)
 
 | Herramienta | Descripción |
 | :--- | :--- |
@@ -97,6 +99,7 @@ Copia y pega este prompt al iniciar tu chat con la IA (más variantes en [`PROMP
 | `dibujar_texto(plano, texto, x, y, altura, capa)` | Inserta texto de una línea en `(x, y)`. |
 | `mover_por_capa(plano, capa, dx, dy)` | Desplaza `(dx, dy)` todas las entidades de una capa. |
 | `ejecutar_comando(plano, comando)` | Activa el plano y envía comandos nativos o expresiones AutoLISP (`SendCommand`). |
+| `ejecutar_en_varios(planos, comando)` | Envía el mismo comando/LISP a varios planos en una sola llamada (paralelo entre instancias distintas y cola segura por PID). |
 | `cargar_lisp(plano, ruta_lsp, comando)` | Carga un script `.lsp` en vivo y ejecuta opcionalmente su comando principal. |
 | `guardar_plano(plano, ruta)` | Guarda cambios (`Save`) o guarda con nuevo nombre (`SaveAs`). |
 

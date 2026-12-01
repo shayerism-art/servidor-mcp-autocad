@@ -277,6 +277,61 @@ def _resolver(plano: str):
     )
 
 
+def _app_de(info: dict):
+    with _inst_lock:
+        inst = _instancias.get(info["pid"])
+    return inst["app"] if inst else None
+
+
+def _esperar_inactivo(app, timeout: float = 120.0) -> bool:
+    """Espera a que AutoCAD quede inactivo (sin comando/LISP en curso)."""
+    if app is None:
+        return True
+    fin = time.time() + timeout
+    while time.time() < fin:
+        try:
+            if bool(app.GetAcadState().IsQuiescent):
+                return True
+        except Exception:
+            pass  # AutoCAD ocupado respondiendo COM: seguir esperando
+        time.sleep(0.15)
+    return False
+
+
+def _activar_doc(app, doc, timeout: float = 15.0):
+    """Activa el documento y espera a que sea realmente el ActiveDocument."""
+    _esperar_inactivo(app)
+    try:
+        _run_safe(doc.Activate)
+    except Exception:
+        pass
+    fin = time.time() + timeout
+    while time.time() < fin:
+        try:
+            if app is None or str(app.ActiveDocument.Name) == str(doc.Name):
+                break
+        except Exception:
+            pass
+        time.sleep(0.1)
+    _esperar_inactivo(app)
+
+
+def _send_command(app, doc, cmd: str, intentos: int = 6):
+    """SendCommand robusto: reactiva el plano y reintenta ante cualquier error COM
+    transitorio (p. ej. 'Item.SendCommand' al cambiar de pestana entre envios)."""
+    ultimo = None
+    for n in range(intentos):
+        try:
+            _activar_doc(app, doc)
+            _run_safe(doc.SendCommand, cmd)
+            _esperar_inactivo(app)
+            return
+        except Exception as e:  # noqa: BLE001
+            ultimo = e
+            time.sleep(0.5 * (n + 1))
+    raise RuntimeError(f"SendCommand fallo tras {intentos} intentos: {ultimo}")
+
+
 def _con_plano(plano: str, accion, activar: bool = False) -> str:
     """Ejecuta 'accion(doc, info)' bajo el candado exclusivo de su instancia."""
     _com_init()
@@ -287,10 +342,7 @@ def _con_plano(plano: str, accion, activar: bool = False) -> str:
     with lock:
         doc = info["_doc"]
         if activar:
-            try:
-                _run_safe(doc.Activate)
-            except Exception:
-                pass
+            _activar_doc(_app_de(info), doc)
         return accion(doc, info)
 
 
@@ -339,8 +391,11 @@ def listar_instancias() -> list[dict]:
     if not res:
         res.append({
             "aviso": (
-                "Ninguna instancia visible. Abre AutoCAD como usuario normal (no Administrador) "
-                "o usa iniciar_autocad(version='2021'|'2024'|'2026')."
+                "Ninguna instancia visible en la tabla COM (ROT). Causas posibles: "
+                "(1) El servidor fue iniciado desde una terminal oculta/aislada en vez del escritorio "
+                "(ejecuta C:\\autocad_mcp\\iniciar_hub.bat directamente en Windows); "
+                "(2) AutoCAD esta abierto como Administrador (abrelo como usuario normal); "
+                "(3) No hay ningun AutoCAD abierto (usa iniciar_autocad)."
             ),
             "progids_instalados": list(_PROGIDS.keys()),
         })
@@ -464,9 +519,47 @@ def ejecutar_comando(plano: str, comando: str) -> str:
     """Envia un comando nativo de AutoCAD o expresion LISP al plano (lo activa antes)."""
     def a(doc, info):
         cmd = comando if comando.endswith((" ", "\n")) else comando + " "
-        _run_safe(doc.SendCommand, cmd)
+        _send_command(_app_de(info), doc, cmd)
         return f"Comando enviado a {info['id']}: {cmd.strip()}"
-    return _con_plano(plano, a, activar=True)
+    return _con_plano(plano, a)
+
+
+@mcp.tool()
+def ejecutar_en_varios(planos: list[str], comando: str) -> list[dict]:
+    """Envia el MISMO comando/LISP a varios planos en UNA sola llamada.
+    Paralelo real entre instancias distintas (ej. 2021 y 2026) y en cola segura
+    dentro de cada instancia (evita el error 'Item.SendCommand')."""
+    _com_init()
+    cmd = comando if comando.endswith((" ", "\n")) else comando + " "
+    grupos: dict[int, list[str]] = {}
+    resultados: dict[str, dict] = {}
+    for p in planos:
+        info, err = _resolver(p)
+        if err:
+            resultados[p] = {"plano": p, "ok": False, "detalle": err}
+        else:
+            grupos.setdefault(info["pid"], []).append(info["id"])
+
+    def worker(ids: list[str]):
+        _com_init()
+        for pid_plano in ids:
+            t0 = time.time()
+            try:
+                def a(doc, info):
+                    _send_command(_app_de(info), doc, cmd)
+                    return "ok"
+                _con_plano(pid_plano, a)
+                resultados[pid_plano] = {"plano": pid_plano, "ok": True,
+                                         "segundos": round(time.time() - t0, 1)}
+            except Exception as e:  # noqa: BLE001
+                resultados[pid_plano] = {"plano": pid_plano, "ok": False, "detalle": str(e)}
+
+    hilos = [threading.Thread(target=worker, args=(ids,), daemon=True) for ids in grupos.values()]
+    for h in hilos:
+        h.start()
+    for h in hilos:
+        h.join()
+    return list(resultados.values())
 
 
 @mcp.tool()
@@ -477,9 +570,9 @@ def cargar_lisp(plano: str, ruta_lsp: str, comando: str = "") -> str:
     if comando:
         cmd += f"{comando}\n"
     def a(doc, info):
-        _run_safe(doc.SendCommand, cmd)
+        _send_command(_app_de(info), doc, cmd)
         return f"LISP cargado en {info['id']}: {ruta}" + (f" + {comando}" if comando else "")
-    return _con_plano(plano, a, activar=True)
+    return _con_plano(plano, a)
 
 
 @mcp.tool()
@@ -500,38 +593,72 @@ def _puerto_ocupado(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+def _buscar_puerto_libre(host: str, port_inicial: int, rango: int = 10) -> int:
+    for p in range(port_inicial, port_inicial + rango):
+        if not _puerto_ocupado(host, p):
+            return p
+    return port_inicial
+
+
+def _iniciar_watchdog(intervalo: float = 20.0):
+    """Hilo en segundo plano que refresca la deteccion de instancias AutoCAD
+    periodicamente (limpia ventanas cerradas y detecta nuevas abiertas)."""
+    def _loop():
+        _com_init()
+        while True:
+            try:
+                _descubrir()
+            except Exception:
+                pass
+            time.sleep(intervalo)
+    t = threading.Thread(target=_loop, name="autocad-watchdog", daemon=True)
+    t.start()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Servidor MCP AutoCAD (Multi-IA & Multi-Version)")
     parser.add_argument("--host", default=os.environ.get("AUTOCAD_HUB_HOST", "127.0.0.1"),
                         help="Host de escucha (por defecto: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("AUTOCAD_HUB_PORT", "8000")),
                         help="Puerto TCP para SSE/HTTP (por defecto: 8000)")
+    parser.add_argument("--auto-port", action="store_true",
+                        help="Si el puerto esta ocupado, busca automaticamente el siguiente libre (8000..8009)")
+    parser.add_argument("--refresh", type=float, default=float(os.environ.get("AUTOCAD_HUB_REFRESH", "20")),
+                        help="Segundos entre refrescos automaticos de instancias AutoCAD (0 desactiva)")
     parser.add_argument("--transport", choices=["sse", "streamable-http", "stdio"], default="sse",
                         help="Transporte MCP: sse (multi-IA simultaneo), streamable-http o stdio")
     args = parser.parse_args()
 
-    mcp.settings.host = args.host
-    mcp.settings.port = args.port
+    if args.refresh > 0:
+        _iniciar_watchdog(args.refresh)
 
     if args.transport == "stdio":
         mcp.run(transport="stdio")
         return
 
+    port = args.port
+    if _puerto_ocupado(args.host, port):
+        if args.auto_port:
+            port = _buscar_puerto_libre(args.host, port)
+        else:
+            print(f"\n[AVISO] El puerto {port} ya esta en uso por otra instancia del servidor.")
+            print("        Usa 'iniciar_hub.bat' para reiniciar limpiamente o pasa --auto-port.\n")
+            if getattr(sys, "frozen", False):
+                input("Presiona Enter para cerrar...")
+            sys.exit(1)
+
+    mcp.settings.host = args.host
+    mcp.settings.port = port
+
     print("=" * 72)
-    print("  SERVIDOR MCP AUTOCAD v2.1 (Portable Multi-IA & Multi-Version)")
+    print("  SERVIDOR MCP AUTOCAD v2.2 (Portable Multi-IA & Multi-Version)")
     print("=" * 72)
-    print(f"  Endpoint SSE  : http://{args.host}:{args.port}/sse")
+    print(f"  Endpoint SSE  : http://{args.host}:{port}/sse")
+    print(f"  Auto-refresco : cada {int(args.refresh)}s (watchdog COM activo)")
     print(f"  AutoCAD en PC : {', '.join(_PROGIDS.keys()) or 'Ninguno detectado aun en HKCR'}")
     print("  Modo          : Usuario estandar (NO ejecutar como Administrador)")
     print("  Detener       : Presiona Ctrl + C")
     print("=" * 72)
-
-    if _puerto_ocupado(args.host, args.port):
-        print(f"\n[AVISO] El puerto {args.port} ya esta en uso por otra instancia del servidor.")
-        print("        Usa 'iniciar_hub.bat' para reiniciar limpiamente o pasa --port 8001.\n")
-        if getattr(sys, "frozen", False):
-            input("Presiona Enter para cerrar...")
-        sys.exit(1)
 
     try:
         mcp.run(transport=args.transport)
